@@ -1,0 +1,119 @@
+name: Publish Flutter preview v0.1.1
+
+on:
+  push:
+    branches: [codex/publish-flutter-preview-v0.1.1]
+    paths:
+      - .github/workflows/publish-flutter-preview-v0.1.1.yml
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-flutter-preview-v0.1.1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: '2eefff70d161fa9275b674d3f88eeff67fae1af4'
+      RUN_ID: '49081417443'
+      ARTIFACT_ID: '16662697097'
+      ARCHIVE_SHA256: '64a66386f59706f355064ac8249365f66e3022d655f8f6f97eae08f2e303da10'
+      TAG: flutter-preview-v0.1.1
+    steps:
+      - name: Verify the main build and APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/flutter-release"
+          mkdir -p "$work/files"
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" |
+            jq -e --arg sha "$SOURCE_SHA" \
+              '.head_branch == "main" and .head_sha == $sha and .conclusion == "success"' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg sha "$SOURCE_SHA" --arg digest "sha256:$ARCHIVE_SHA256" --argjson run "$RUN_ID" \
+              '.workflow_run.id == $run and .workflow_run.head_sha == $sha and .expired == false and .digest == $digest' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$work/artifact.zip"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$work/artifact.zip" | sha256sum --check -
+          unzip -q "$work/artifact.zip" -d "$work/files"
+          cd "$work/files"
+          grep -Ex '[0-9a-f]{64}  yunchuang-flutter-preview.apk' SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          test -s yunchuang-flutter-preview.apk
+      - name: Check the APK and preview upgrade compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/flutter-release"
+          apk="$work/files/yunchuang-flutter-preview.apk"
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$build_tools/apksigner" ]]; then
+            sdkmanager 'build-tools;36.0.0'
+          fi
+          badging="$("$build_tools/aapt" dump badging "$apk")"
+          grep -Fq "package: name='io.github.zhenbinpingboop.preview.yunchuang_preview' versionCode='2' versionName='0.1.1'" <<< "$badging"
+          grep -Fxq "sdkVersion:'29'" <<< "$badging"
+          "$build_tools/apksigner" verify --print-certs "$apk" > "$work/new-signature.txt"
+          if gh release download flutter-preview-v0.1.0 --pattern yunchuang-flutter-preview.apk --dir "$work/old" &&
+            "$build_tools/apksigner" verify --print-certs "$work/old/yunchuang-flutter-preview.apk" > "$work/old-signature.txt"; then
+            if diff -q \
+              <(grep -F 'certificate SHA-256 digest:' "$work/old-signature.txt") \
+              <(grep -F 'certificate SHA-256 digest:' "$work/new-signature.txt"); then
+              printf '%s\n' same > "$work/upgrade"
+            else
+              printf '%s\n' different > "$work/upgrade"
+            fi
+          else
+            printf '%s\n' unverified > "$work/upgrade"
+          fi
+          printf 'Previous preview certificate comparison: %s\n' "$(cat "$work/upgrade")"
+      - name: Publish the Android preview on GitHub Releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/flutter-release"
+          apk="$work/files/yunchuang-flutter-preview.apk"
+          sums="$work/files/SHA256SUMS.txt"
+          cat > "$work/notes.md" <<'NOTES'
+          芸窗 Flutter 安卓预览版，最低系统版本为 Android 10。使用独立安装标识，可与旧版芸窗并存。
+
+          - 打开应用直接进入书架，恢复芸窗原图标。
+          - 从书架导入 TXT、EPUB 和 PDF。书架在设备本地保存。
+          - 从书架菜单恢复旧版 JSON 备份。书目缺少正文时，可点「补原文件」选取原书。
+          - EPUB 支持正文阅读，解压由 Flutter 端完成。插图和原书排版尚未支持。
+
+          下载 yunchuang-flutter-preview.apk 安装。此包使用调试签名，随附 SHA256SUMS.txt。
+          NOTES
+          case "$(cat "$work/upgrade")" in
+            different)
+              printf '\n本包与 Flutter v0.1.0 预览包的签名不同，无法覆盖安装。请先保留原始备份和图书文件，再卸载旧 Flutter 预览版并安装本版。\n' >> "$work/notes.md"
+              ;;
+            unverified)
+              printf '\n如果安装时系统提示与旧 Flutter 预览包签名不一致，请先保留原始备份和图书文件，再卸载旧 Flutter 预览版并安装本版。\n' >> "$work/notes.md"
+              ;;
+          esac
+          if release="$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv' 2>/dev/null)"; then
+            IFS=$'\t' read -r draft target <<< "$release"
+            test "$target" = "$SOURCE_SHA"
+            if [[ "$draft" == false ]]; then
+              gh release download "$TAG" --pattern yunchuang-flutter-preview.apk --pattern SHA256SUMS.txt --dir "$work/published"
+              cmp "$apk" "$work/published/yunchuang-flutter-preview.apk"
+              cmp "$sums" "$work/published/SHA256SUMS.txt"
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+              --title '芸窗 Flutter 安卓预览版 v0.1.1' --notes-file "$work/notes.md"
+          fi
+          gh release upload "$TAG" "$apk" "$sums" --clobber
+          gh release edit "$TAG" --draft=false --latest=false
+          gh release download "$TAG" --pattern yunchuang-flutter-preview.apk --pattern SHA256SUMS.txt --dir "$work/published"
+          cmp "$apk" "$work/published/yunchuang-flutter-preview.apk"
+          cmp "$sums" "$work/published/SHA256SUMS.txt"
+          gh release view "$TAG" --json url --jq .url
